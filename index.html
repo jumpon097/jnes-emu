@@ -86,7 +86,7 @@ main{height:100dvh}
 </style></head><body>
 <main>
 <aside><div style="text-align:center;width:100%"><button id="games">☰ คลังเกม</button><small id="current">เลือกเกม</small></div>
-<div class="line"><button id="pause">พักเกม</button><button id="sound">เสียง ✓</button></div>
+<div class="line"><button id="pause">พักเกม</button><button id="sound" aria-pressed="true">เสียง !</button><button id="soundFix" type="button" title="เริ่มระบบเสียงใหม่" aria-label="กู้คืนระบบเสียง">กู้เสียง</button></div>
 <div id="pad"><span></span><button data-k="4">▲</button><span></span><button data-k="6">◀</button><i></i><button data-k="7">▶</button><span></span><button data-k="5">▼</button></div>
 <div class="line"><button id="save">บันทึก</button><button id="load">โหลด</button></div></aside>
 <section><div id="screen"><canvas width="256" height="240"></canvas><div id="cover" hidden><b id="title">PAUSE</b><button id="go">เล่นต่อ</button></div></div><div id="msg">กด START เพื่อเริ่ม • เลือกด่านด้วย ▲ ▼ แล้วกด START</div></section>
@@ -94,7 +94,7 @@ main{height:100dvh}
 <div class="line"><button data-k="2">SELECT</button><button data-k="3" class="gold">START</button></div>
 <div id="diamond"><button data-k="10">X</button><button data-k="11">Y</button><button data-k="1">B</button><button data-k="0">A</button></div><div id="fire"><button data-k="1">B</button><button data-k="0">A</button></div>
 <div class="line"><button class="shoulder" data-k="12">L</button><button class="shoulder" data-k="13">R</button><button data-k="8">ยิงรัว</button><button id="reset">เริ่มใหม่</button></div></aside></main><dialog id="shelf" aria-label="คลังเกม NES และ SNES"><header><div><b>RETRO ARCADE</b><small id="count">คลังเกมของฉัน</small></div><input type="file" id="files" accept=".nes,.NES,.smc,.SMC,.sfc,.SFC,application/octet-stream" multiple hidden><button id="add">＋ เพิ่ม ROM</button><button hidden id="close">กลับ</button></header><div id="notice" role="status">เลือกไฟล์ .nes / .smc / .sfc จากเครื่อง เพิ่มได้ทีละหลายเกม</div><div id="rows"></div><footer><span>เกมและเซฟเก็บในเบราว์เซอร์นี้เท่านั้น</span><button id="settings">จอย / คีย์บอร์ด</button><button id="getapp">ติดตั้งแอป</button></footer></dialog><dialog id="controls">
-<div class="padhead"><button id="backPad">เสร็จ</button><h2>ตั้งค่าจอย <small>3.1</small></h2>
+<div class="padhead"><button id="backPad">เสร็จ</button><h2>ตั้งค่าจอย <small>3.2</small></h2>
 <div class="selectors">
 <select id="system" aria-label="ระบบ"><option value="snes">SNES · SMC</option><option value="nes">NES</option></select>
 <select id="port" aria-label="จอยที่ตั้งค่า"></select>
@@ -119,10 +119,86 @@ main{height:100dvh}
 let rom=null;const seed=null;
 const $=s=>document.querySelector(s),ctx=$('canvas').getContext('2d',{alpha:false}),pic=ctx.createImageData(256,240),pixels=new Uint32Array(pic.data.buffer);
 let ac,out,muted=false,paused=false,buf=new Float32Array(32768),read=0,write=0,frame,stamp=0,debt=0,failed=false;
-function audio(){
- if(!ac)try{ac=new AudioContext({sampleRate:48000});out=ac.createScriptProcessor(2048,0,1);
- out.onaudioprocess=e=>{let a=e.outputBuffer.getChannelData(0);for(let i=0;i<a.length;i++)a[i]=paused||muted||read>=write?0:buf[(read++)&32767]};out.connect(ac.destination)}catch(e){}
- if(ac&&ac.state=='suspended')ac.resume()
+// v3.2 — keep the emulator's 48 kHz stream, unlock Web Audio in real iOS gestures.
+let audioSource,audioPhase=0,audioAttempt=0,audioCreated=0,audioTick=0,audioWaiting=0;
+const iosAudio=/iPad|iPhone|iPod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+function audioStatus(){
+ const b=$('#sound'),state=ac?.state||'not-created';
+ b.textContent=muted?'ปิดเสียง':state==='running'?'เสียง ✓':'เสียง !';
+ b.title=muted?'ปิดเสียงอยู่':state==='running'?'AudioContext: running':'แตะเปิดเสียงหรือกดกู้เสียง • '+state;
+ b.setAttribute('aria-pressed',String(!muted));
+}
+function audioSession(){
+ if(iosAudio)try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch{}
+}
+function dropAudio(){
+ const prev=ac,processor=out,source=audioSource;
+ ac=out=audioSource=undefined;read=write;audioPhase=audioWaiting=0;
+ if(processor){processor.onaudioprocess=null;try{processor.disconnect()}catch{}}
+ if(source){try{source.stop()}catch{}try{source.disconnect()}catch{}}
+ if(prev){prev.onstatechange=null;try{Promise.resolve(prev.close()).catch(()=>{})}catch{}}
+}
+function createAudio(){
+ const AudioCtor=window.AudioContext||window.webkitAudioContext;
+ if(!AudioCtor)return false;
+ audioSession();
+ try{
+  try{ac=new AudioCtor({sampleRate:48000})}catch{ac=new AudioCtor()}
+  const current=ac;audioCreated=Date.now();audioTick=0;
+  // A connected silent input keeps the processor active on WebKit.
+  out=current.createScriptProcessor(2048,1,1);
+  audioSource=current.createBufferSource();
+  audioSource.buffer=current.createBuffer(1,128,current.sampleRate);
+  audioSource.loop=true;audioSource.connect(out);
+  const step=48000/current.sampleRate;
+  out.onaudioprocess=e=>{
+   if(ac!==current)return;
+   audioTick=Date.now();const a=e.outputBuffer.getChannelData(0);
+   if(paused||muted){a.fill(0);audioPhase=0;return}
+   for(let i=0;i<a.length;i++){
+    if(read>=write){a[i]=0;audioPhase=0;continue}
+    if(step===1){a[i]=buf[(read++)&32767];continue}
+    const p=buf[read&32767],q=read+1<write?buf[(read+1)&32767]:p;
+    a[i]=p+(q-p)*audioPhase;audioPhase+=step;
+    const n=Math.floor(audioPhase);read=Math.min(write,read+n);audioPhase-=n;
+   }
+  };
+  out.connect(current.destination);audioSource.start(0);
+  current.onstatechange=()=>{
+   if(ac!==current)return;
+   if(current.state==='running')audioWaiting=0;
+   audioStatus();
+  };
+  return true;
+ }catch(e){console.warn('Audio init failed',e);dropAudio();return false}
+}
+function audio(e,force=false){
+ if(muted||document.hidden)return;
+ const gesture=!!e?.isTrusted,now=Date.now();
+ // Recover when resume stalls or the processor stops firing after interruption.
+ if(force||ac?.state==='closed'||(gesture&&ac&&(
+   (ac.state!=='running'&&audioWaiting&&now-audioWaiting>2500)||
+   (ac.state==='running'&&now-(audioTick||audioCreated)>3500)
+  )))dropAudio();
+ if(!ac&&!createAudio()){audioStatus();return}
+ audioStatus();
+ if(ac.state==='running')return;
+ if(!gesture&&!force&&audioWaiting&&now-audioAttempt<1000)return;
+ const current=ac;audioSession();audioAttempt=now;if(!audioWaiting)audioWaiting=now;
+ try{
+  Promise.resolve(current.resume()).then(()=>{
+   if(ac===current){if(current.state==='running')audioWaiting=0;audioStatus()}
+  }).catch(()=>{if(ac===current)audioStatus()});
+ }catch{audioStatus()}
+}
+function audioGesture(e){
+ if(e.type==='pointerdown'&&e.pointerType!=='mouse')return;
+ if(e.target?.closest?.('#sound,#soundFix'))return;
+ audio(e);
+}
+function soundRecovered(e){
+ muted=false;audio(e,true);
+ msg('สั่งกู้เสียงแล้ว • หากยังเงียบ ลองเพิ่มระดับเสียงหรือปิดโหมด Silent');
 }
 const knownBad=new Set(['f383837a152f3024080f5058ea7021a2d868ebe0b7b9452863499810e2357406','f0d103da8b8f22fc884d781f94f85dc841cb451008792cef7035ecb3a009b406']);
 function snesImage(a){
@@ -173,7 +249,7 @@ $('#pad').onpointerdown=e=>{if(paused)return;$('#pad').setPointerCapture(e.point
 $('#pad').onpointermove=e=>{if($('#pad').hasPointerCapture(e.pointerId))steer(e)};
 for(let b of document.querySelectorAll('[data-k]'))if(!b.closest('#pad'))b.onpointerdown=e=>{if(paused)return;b.setPointerCapture(e.pointerId);hit(+b.dataset.k,e.pointerId)};
 for(let ev of ['pointerup','pointercancel','lostpointercapture'])document.addEventListener(ev,e=>{touches.delete(e.pointerId);sync()});
-document.addEventListener('pointerdown',audio,true);document.oncontextmenu=e=>e.preventDefault();
+for(const event of ['pointerdown','pointerup','touchend','click','keydown'])document.addEventListener(event,audioGesture,true);document.oncontextmenu=e=>e.preventDefault();
 const controls=$('#controls'),key2=new Set(),physical=new Set();
 let pads=[new Set(),new Set()],lastSig='',prior=[],lastNames=null,prevPause=false,devices=[],profiles={},learn=null,blocked=false;
 const prefsKey='pads:'+location.pathname.replace(/index\.html$/,'');
@@ -319,9 +395,10 @@ document.onkeydown=e=>{
 document.onkeyup=e=>{if(physical.delete(e.code))keySync()};
 function hold(){paused=true;release();read=write;$('#cover').hidden=false;$('#pause').textContent='เล่นต่อ'}
 function toggle(){if(!active||shelf.open)return;if(!paused)return hold();if(failed)return;paused=false;stamp=0;$('#cover').hidden=true;$('#pause').textContent='พักเกม';audio()}
-window.hold=hold;document.onvisibilitychange=()=>{if(document.hidden)hold()};window.onblur=release;
+window.hold=hold;document.onvisibilitychange=()=>{if(document.hidden)hold();else if(ac&&!muted)audio()};window.addEventListener('pageshow',()=>{if(ac&&!muted)audio()});window.onblur=release;
 $('#go').onclick=$('#pause').onclick=toggle;
-$('#sound').onclick=()=>{muted=!muted;read=write;$('#sound').textContent=muted?'ปิดเสียง':'เสียง ✓'};
+$('#sound').onclick=e=>{if(muted){muted=false;read=write;audio(e)}else if(ac?.state==='running'){muted=true;read=write}else audio(e);audioStatus()};
+$('#soundFix').onclick=soundRecovered;audioStatus();
 function msg(t){$('#msg').textContent=t}
 function ask(el,op){if(el.arm>Date.now()){el.arm=0;op();return}el.arm=Date.now()+3500;msg('แตะ “'+el.textContent+'” ซ้ำเพื่อยืนยัน');setTimeout(()=>{if(el.arm&&el.arm<=Date.now())msg('กด START เพื่อเล่น')},3600)}
 $('#reset').onclick=function(){ask(this,()=>{release();nes.loadROM(rom);failed=false;$('#title').textContent='PAUSE';read=write;if(paused)toggle();msg('เริ่มเกมใหม่')})};
@@ -370,7 +447,7 @@ async function render(){
  for(const e of entries){
  const item=element('div','','cart'),box=element('div',''),start=element('button',e.id===active?'เล่นต่อ':'เล่น','start');
  box.append(element('strong',e.name),element('small',(e.snes?'SNES  •  ':'NES  •  ')+(knownBad.has(e.id)?'⚠ ทดสอบแล้วจอดำ ลองไฟล์เต็ม • ':'')+(e.size/1024).toFixed(1)+' KiB   •   '+e.id.slice(0,6).toUpperCase()));
- item.append(box,start);start.onclick=()=>play(e);
+ item.append(box,start);start.onclick=event=>{audio(event);play(e)};
  const del=element('button','ลบ','del');del.onclick=async()=>{
  if(busy||!confirm('นำ '+e.name+' ออกจากคลังนี้? ไฟล์ต้นฉบับและเซฟที่กดบันทึกไว้จะยังอยู่'))return;
  lock(true);try{
@@ -445,11 +522,11 @@ button.onclick=async()=>{
 };
 function fail(){status.textContent='ยังไม่พร้อมออฟไลน์'}
 if(!('serviceWorker' in navigator)||!window.isSecureContext||location.protocol==='file:'){fail();return}
-navigator.serviceWorker.register('./sw.js',{scope:'./'}).then(async reg=>{
+navigator.serviceWorker.register('./sw.js',{scope:'./',updateViaCache:'none'}).then(async reg=>{
  if(reg.installing)reg.installing.addEventListener('statechange',e=>{if(e.target.state==='redundant'&&!reg.active)fail()});
  const ready=await navigator.serviceWorker.ready;
  const ids=(await caches.keys()).filter(x=>x.startsWith('tank90:'+ready.scope+':'));
- for(let id of ids){let c=await caches.open(id);if(await c.match(new URL('index.html',ready.scope).href)){status.textContent='● พร้อมออฟไลน์';status.className='ok';$('#shelf footer span').textContent='● พร้อมออฟไลน์ • เก็บเกมและเซฟในเครื่องนี้';return}}
+ for(let id of ids){let c=await caches.open(id);if(await c.match(new URL('index.html',ready.scope).href)){status.textContent='● พร้อมออฟไลน์ · 3.2';status.className='ok';$('#shelf footer span').textContent='● พร้อมออฟไลน์ • เก็บเกมและเซฟในเครื่องนี้';return}}
  fail()
 }).catch(fail)
 })();
